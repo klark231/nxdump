@@ -12,8 +12,10 @@ import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.nxdump.core.Analyzer
 import com.nxdump.core.Container
 import com.nxdump.core.Dumper
+import com.nxdump.core.Nup
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -27,6 +29,8 @@ data class Request(
     val exefs: Boolean, val romfs: Boolean,
     val dlc: List<DlcRef> = emptyList(),
     val jobs: Int = 1,
+    /** Which update package, when the update file is a NUP (it can hold several versions). */
+    val updateVersion: Long? = null,
 )
 
 enum class Phase { IDLE, RUNNING, DONE, FAILED, CANCELLED }
@@ -83,7 +87,7 @@ class ExtractService : Service() {
         var phase = Phase.DONE
         var msg: String? = null
         try {
-            val keys = KeyStore.load(ctx) ?: throw IOException("Keys are not set up")
+            val keys = KeyStore.load(ctx)  // (only NSP / XCI files need them: the core says so if one is used without)
             val tree = Prefs(ctx).outputTree?.let { Uri.parse(it) } ?: throw IOException("Output folder is not set")
             val tags = buildList { if (r.updateUri != null) add("update"); if (r.dlc.isNotEmpty()) add("DLC") }
             val folder = (r.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifEmpty { "game" }) +
@@ -106,18 +110,44 @@ class ExtractService : Service() {
                 }
                 override fun cancelled() = Extractor.cancelFlag
             }
-            // Each file is opened once, even when base / update / DLC live in the same bundle NSP.
+            // Each file is opened once, even when base / update / DLC live in the same bundle NSP or NUP.
             val opened = HashMap<String, Container>()
+            val openedNup = HashMap<String, NupFile>()
             fun openOnce(uri: String, name: String): Container =
                 opened.getOrPut(uri) { openContainer(ctx, Uri.parse(uri), name) }
+            fun nupOnce(uri: String, name: String): Nup =
+                openedNup.getOrPut(uri) { openNup(ctx, Uri.parse(uri), name) }.nup
+            fun isNup(name: String?) = name != null && name.endsWith(".nup", ignoreCase = true)
             try {
                 val needGame = r.exefs || r.romfs
-                val base = if (needGame) openOnce(r.baseUri, r.baseName) else null
-                val upd = if (needGame) r.updateUri?.let { openOnce(it, r.updateName ?: "update") } else null
-                val dlc = r.dlc.map { Dumper.Dlc(openOnce(it.uri, it.name), it.titleId) }
-                Dumper.dump(base, upd, r.appId, r.exefs, r.romfs, dlc, keys, sink, progress, r.jobs)
+                var base: Container? = null
+                var upd: Container? = null
+                var nupGame: Dumper.NupGame? = null
+                if (needGame && isNup(r.baseName)) {
+                    val b = nupOnce(r.baseUri, r.baseName).packages
+                        .firstOrNull { it.kind == Nup.KIND_BASE && Analyzer.appIdOf(it.titleId) == r.appId }
+                        ?: throw IOException("The game isn't in \"${r.baseName}\" any more")
+                    val u = r.updateUri?.let { uri ->
+                        val ups = nupOnce(uri, r.updateName ?: "update").packages
+                            .filter { it.kind == Nup.KIND_UPDATE && Analyzer.appIdOf(it.titleId) == r.appId }
+                        ups.firstOrNull { it.version == r.updateVersion } ?: ups.maxByOrNull { it.version }
+                            ?: throw IOException("The update isn't in \"${r.updateName}\" any more")
+                    }
+                    nupGame = Dumper.NupGame(b, u)
+                } else if (needGame) {
+                    base = openOnce(r.baseUri, r.baseName)
+                    upd = r.updateUri?.let { openOnce(it, r.updateName ?: "update") }
+                }
+                val dlc = r.dlc.filter { !isNup(it.name) }.map { Dumper.Dlc(openOnce(it.uri, it.name), it.titleId) }
+                // a NUP DLC title can be several packages (one per content): all of them, in the file's order
+                val nupDlc = r.dlc.filter { isNup(it.name) }.map { d ->
+                    nupOnce(d.uri, d.name).packages.filter { it.kind == Nup.KIND_ADDON && it.titleId == d.titleId }
+                        .ifEmpty { throw IOException("DLC ${"%016X".format(d.titleId)} isn't in \"${d.name}\" any more") }
+                }
+                Dumper.dump(base, upd, nupGame, r.appId, r.exefs, r.romfs, dlc, nupDlc, keys, sink, progress, r.jobs)
             } finally {
                 opened.values.forEach { try { it.close() } catch (_: Exception) { } }
+                openedNup.values.forEach { try { it.close() } catch (_: Exception) { } }
             }
         } catch (e: InterruptedIOException) {
             phase = Phase.CANCELLED; msg = "Cancelled. Partial files were left in the output folder."

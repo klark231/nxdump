@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.nxdump.core.Analyzer
 import com.nxdump.core.Container
 import com.nxdump.core.Keys
+import com.nxdump.core.Nup
 import com.nxdump.core.Source
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,7 +22,10 @@ data class Entry(
     val uri: String, val fileName: String, val size: Long, val modified: Long,
     val kind: Int, val titleId: Long, val appId: Long, val version: Long,
     val name: String, val displayVersion: String, val hasIcon: Boolean, val error: String?,
-)
+) {
+    /** From a NUP file (unencrypted dump: no keys, its updates are file trees rather than patches). */
+    val isNup: Boolean get() = fileName.endsWith(".nup", ignoreCase = true)
+}
 
 data class Game(val appId: Long, val base: Entry, val updates: List<Entry>, val dlc: List<Entry>) {
     val dlcCount: Int get() = dlc.size
@@ -39,8 +43,28 @@ fun openContainer(ctx: Context, uri: Uri, name: String): Container {
     }
 }
 
+/** A NUP file opened for reading; closing it closes the file. */
+class NupFile(val nup: Nup, private val src: Closeable) : Closeable {
+    override fun close() = src.close()
+}
+
+fun openNup(ctx: Context, uri: Uri, name: String): NupFile {
+    val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("Cannot open $name")
+    val fis = FileInputStream(pfd.fileDescriptor)
+    val src = Source.OfChannel(fis.channel, Closeable { fis.close(); pfd.close() })
+    try {
+        return NupFile(Nup.open(src, name), src)
+    } catch (e: Exception) {
+        src.close()
+        throw e
+    }
+}
+
 object Library {
-    private val EXT = listOf(".nsp", ".xci", ".nsz", ".xcz")
+    private val EXT = listOf(".nsp", ".xci", ".nsz", ".xcz", ".nup")
+
+    /** Folders are searched this deep (game / update / DLC folders nested in each other, version folders...). */
+    const val MAX_DEPTH = 10
 
     fun iconFile(ctx: Context, titleId: Long): File =
         File(File(ctx.filesDir, "icons").apply { mkdirs() }, "%016x.jpg".format(titleId))
@@ -54,7 +78,7 @@ object Library {
         null
     }
 
-    fun listTree(ctx: Context, tree: Uri, maxDepth: Int = 4): List<LibFile> {
+    fun listTree(ctx: Context, tree: Uri, maxDepth: Int = MAX_DEPTH): List<LibFile> {
         val out = ArrayList<LibFile>()
         val cols = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -94,8 +118,9 @@ object Library {
         null
     }
 
+    /** keys may be null: NUP files are still read; NSP / XCI files are listed as needing prod.keys. */
     fun scan(
-        ctx: Context, files: List<LibFile>, keys: Keys, cache: List<Entry>,
+        ctx: Context, files: List<LibFile>, keys: Keys?, cache: List<Entry>,
         cancelled: () -> Boolean, progress: (Int, Int) -> Unit,
     ): List<Entry> {
         val byUri = cache.groupBy { it.uri }
@@ -103,16 +128,30 @@ object Library {
         files.forEachIndexed { i, f ->
             if (cancelled()) return out
             progress(i, files.size)
-            val hit = byUri[f.uri]?.takeIf { l -> l.isNotEmpty() && l.all { it.size == f.size && it.modified == f.modified } }
+            val hit = byUri[f.uri]?.takeIf { l ->
+                l.isNotEmpty() && l.all { it.size == f.size && it.modified == f.modified } &&
+                    !(keys != null && l.any { it.error == NEEDS_KEYS })  // (read again once keys are there)
+            }
             if (hit != null) out.addAll(hit) else out.addAll(analyze(ctx, f, keys))
         }
         progress(files.size, files.size)
         return out
     }
 
-    private fun analyze(ctx: Context, f: LibFile, keys: Keys): List<Entry> = try {
-        openContainer(ctx, Uri.parse(f.uri), f.name).use { c ->
-            Analyzer.analyze(c, keys).map { i ->
+    const val NEEDS_KEYS = "prod.keys is needed for NSP / XCI files (Settings \u2192 Keys)"
+
+    private fun analyze(ctx: Context, f: LibFile, keys: Keys?): List<Entry> = try {
+        if (f.name.endsWith(".nup", ignoreCase = true)) {
+            openNup(ctx, Uri.parse(f.uri), f.name).use { n -> entries(ctx, f, Analyzer.analyze(n.nup)) }
+        } else if (keys == null) {
+            listOf(Entry(f.uri, f.name, f.size, f.modified, -1, 0, 0, 0, f.name, "", false, NEEDS_KEYS))
+        } else openContainer(ctx, Uri.parse(f.uri), f.name).use { c -> entries(ctx, f, Analyzer.analyze(c, keys)) }
+    } catch (e: Exception) {
+        listOf(Entry(f.uri, f.name, f.size, f.modified, -1, 0, 0, 0, f.name, "", false, e.message ?: "Unreadable file"))
+    }
+
+    private fun entries(ctx: Context, f: LibFile, infos: List<Analyzer.Info>): List<Entry> =
+            infos.map { i ->
                 val icon: ByteArray? = i.icon
                 if (icon != null) try { iconFile(ctx, i.titleId).writeBytes(icon) } catch (e: Exception) { }
                 val kind = if (i.error != null && i.titleId == 0L) -1 else i.kind
@@ -121,23 +160,40 @@ object Library {
                     i.name.ifBlank { f.name.substringBeforeLast('.') }, i.displayVersion, icon != null, i.error,
                 )
             }
-        }
-    } catch (e: Exception) {
-        listOf(Entry(f.uri, f.name, f.size, f.modified, -1, 0, 0, 0, f.name, "", false, e.message ?: "Unreadable file"))
-    }
 
     fun group(entries: List<Entry>): List<Game> {
         val ok = entries.filter { it.kind >= 0 && it.error == null }
         return ok.filter { it.kind == Analyzer.BASE }.distinctBy { it.appId }.map { b ->
             Game(
                 b.appId, b,
-                ok.filter { it.kind == Analyzer.UPDATE && it.appId == b.appId }.sortedByDescending { it.version },
+                // an NSP / XCI update patches an NSP / XCI base; a NUP update is a file tree for a NUP base
+                ok.filter { it.kind == Analyzer.UPDATE && it.appId == b.appId && it.isNup == b.isNup }
+                    .distinctBy { it.version }.sortedByDescending { it.version },
                 // one entry per DLC title; if several versions are present keep the newest
                 ok.filter { it.kind == Analyzer.DLC && it.appId == b.appId }
                     .groupBy { it.titleId }.map { (_, v) -> v.maxBy { it.version } }.sortedBy { it.titleId },
             )
         }.sortedBy { it.base.name.lowercase() }
     }
+
+    /** Updates and DLC found whose base game isn't in the library (shown so it's clear they were seen). */
+    fun orphans(entries: List<Entry>, games: List<Game>): List<Entry> {
+        val ok = entries.filter { it.kind >= 0 && it.error == null }
+        val used = games.flatMap { g -> listOf(g.base) + g.updates + g.dlc }.map { it.uri to it.titleId }.toSet()
+        return ok.filter { it.kind != Analyzer.BASE && (it.uri to it.titleId) !in used }
+            .distinctBy { it.uri to it.titleId }
+            .map { e ->
+                val base = games.find { it.appId == e.appId }
+                val why = if (e.kind == Analyzer.UPDATE && base != null)
+                    "Update for ${base.base.name}, but it's ${if (e.isNup) "a NUP" else "an NSP / XCI"} file and the game is " +
+                        "${if (base.base.isNup) "a NUP" else "an NSP / XCI"} file: add the game in the same format"
+                else "${if (e.kind == Analyzer.UPDATE) "Update" else "DLC"} ${versionText(e)}for ${"%016X".format(e.appId)}: " +
+                    "its base game isn't in the library"
+                e.copy(error = why)
+            }
+    }
+
+    private fun versionText(e: Entry) = if (e.kind == Analyzer.UPDATE) "${if (e.displayVersion.isNotBlank()) "v${e.displayVersion}" else "v${e.version}"} " else ""
 
     // ---- cache -------------------------------------------------------------------------------
     private fun cacheFile(ctx: Context) = File(ctx.filesDir, "library_v2.json")

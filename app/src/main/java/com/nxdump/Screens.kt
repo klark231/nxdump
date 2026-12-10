@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
@@ -106,7 +107,7 @@ import kotlinx.coroutines.withContext
 
 class Pickers(
     val prodKeys: () -> Unit, val titleKeys: () -> Unit, val gamesFolder: () -> Unit,
-    val outputFolder: () -> Unit, val addFile: () -> Unit,
+    val outputFolder: () -> Unit, val addFile: () -> Unit, val addFolder: () -> Unit,
 )
 
 @Composable
@@ -116,10 +117,11 @@ fun rememberPickers(vm: AppViewModel): Pickers {
     val games = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) vm.setGamesFolder(u) }
     val out = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) vm.setOutputFolder(u) }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> if (u != null) vm.addFile(u) }
+    val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) vm.addFolder(u) }
     return remember {
         Pickers(
             { prod.launch(arrayOf("*/*")) }, { title.launch(arrayOf("*/*")) },
-            { games.launch(null) }, { out.launch(null) }, { file.launch(arrayOf("*/*")) },
+            { games.launch(null) }, { out.launch(null) }, { file.launch(arrayOf("*/*")) }, { folder.launch(null) },
         )
     }
 }
@@ -223,7 +225,8 @@ fun StepPage(icon: ImageVector, title: String, body: String, content: @Composabl
 @Composable
 fun Wizard(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState) {
     var step by remember { mutableIntStateOf(0) }
-    val canNext = when (step) { 1 -> vm.keysSummary != null; 3 -> vm.outputName != null; else -> true }
+    // (keys only matter for NSP / XCI: a NUP-only library needs none)
+    val canNext = when (step) { 3 -> vm.outputName != null; else -> true }
     Scaffold(
         containerColor = Color.Transparent,
         snackbarHost = { SnackbarHost(snack) },
@@ -250,10 +253,11 @@ fun Wizard(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState) {
                     )
                     1 -> StepPage(
                         Icons.Default.VpnKey, "Your keys",
-                        "NxDump needs prod.keys from your own console (for example dumped with Lockpick_RCM). " +
-                            "title.keys is optional.",
+                        "NSP and XCI files need prod.keys from your own console (for example dumped with Lockpick_RCM); " +
+                            "title.keys is optional. NUP files (unencrypted Switch / Switch 2 dumps) need no keys: skip this " +
+                            "if that's all you have.",
                     ) {
-                        PickerCard("prod.keys", "Required", vm.keysSummary, if (vm.keysSummary == null) "Select" else "Change", pickers.prodKeys)
+                        PickerCard("prod.keys", "Needed for NSP / XCI", vm.keysSummary, if (vm.keysSummary == null) "Select" else "Change", pickers.prodKeys)
                         PickerCard(
                             "title.keys", "Optional \u2014 only for games without an included ticket",
                             if (vm.titleKeyCount > 0) "${vm.titleKeyCount} title keys" else null,
@@ -262,8 +266,8 @@ fun Wizard(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState) {
                     }
                     2 -> StepPage(
                         Icons.Default.Folder, "Your games",
-                        "Choose the folder that holds your NSP / XCI files. Games and their updates are listed automatically. " +
-                            "You can skip this and add files one by one later.",
+                        "Choose the folder that holds your NSP / XCI / NUP files. Every subfolder is searched, and games are " +
+                            "listed with their updates and DLC automatically. You can skip this and add folders or files later.",
                     ) {
                         PickerCard("Game folder", "Optional", vm.gamesName, if (vm.gamesName == null) "Select" else "Change", pickers.gamesFolder)
                     }
@@ -302,15 +306,23 @@ fun LibraryScreen(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState) 
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = pickers.addFile, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Add file") },
-            )
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                // a folder: the game with its updates and DLC in any of its subfolders, found together
+                ExtendedFloatingActionButton(
+                    onClick = pickers.addFolder, icon = { Icon(Icons.Default.CreateNewFolder, null) }, text = { Text("Add folder") },
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                ExtendedFloatingActionButton(
+                    onClick = pickers.addFile, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Add file") },
+                )
+            }
         },
     ) { pad ->
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = pad.calculateTopPadding() + 8.dp, bottom = pad.calculateBottomPadding() + 96.dp,
+                start = 16.dp, end = 16.dp, top = pad.calculateTopPadding() + 8.dp, bottom = pad.calculateBottomPadding() + 168.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -332,7 +344,8 @@ fun LibraryScreen(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState) 
                     Icon(Icons.Default.SportsEsports, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.outline)
                     Text("No games yet", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "Choose a game folder in Settings, or tap Add file.",
+                        "Choose a game folder in Settings, or tap Add folder (a game with its updates and DLC in any " +
+                            "subfolder) or Add file.",
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -372,7 +385,8 @@ fun ProblemsCard(list: List<Entry>) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                "${list.size} file${if (list.size == 1) "" else "s"} couldn't be read", style = MaterialTheme.typography.titleSmall,
+                "${list.size} file${if (list.size == 1) "" else "s"} need${if (list.size == 1) "s" else ""} attention",
+                style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
             list.take(5).forEach {
@@ -430,7 +444,8 @@ fun GameSheet(vm: AppViewModel, g: Game, pickers: Pickers, onDismiss: () -> Unit
             if (hasUpdate) {
                 OptionRow(
                     "Merge update ${versionLabel(g.updates[minOf(sel, g.updates.size - 1)])}",
-                    "Uses the update's ExeFS and patches RomFS on top of the base game", useUpdate,
+                    if (g.base.isNup) "Uses the update's ExeFS and its RomFS files over the base game's"
+                    else "Uses the update's ExeFS and patches RomFS on top of the base game", useUpdate,
                 ) { useUpdate = it }
                 if (useUpdate && g.updates.size > 1) {
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -441,7 +456,7 @@ fun GameSheet(vm: AppViewModel, g: Game, pickers: Pickers, onDismiss: () -> Unit
                 }
             } else {
                 Text(
-                    "No update found for this game. Add the update NSP to merge it.",
+                    "No update found for this game. Add the update ${if (g.base.isNup) "NUP" else "NSP"} (or a folder with it) to merge it.",
                     Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -469,7 +484,7 @@ fun GameSheet(vm: AppViewModel, g: Game, pickers: Pickers, onDismiss: () -> Unit
                 }
             } else {
                 Text(
-                    "No DLC found for this game. Add the DLC NSP to extract it.",
+                    "No DLC found for this game. Add the DLC file (or a folder with it) to extract it.",
                     Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -602,6 +617,12 @@ fun SettingsScreen(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState)
             )
             SectionLabel("Library")
             ListItem(
+                headlineContent = { Text("Added folders") },
+                supportingContent = { Text("${vm.folderCount} folder(s), searched with every subfolder") },
+                trailingContent = { if (vm.folderCount > 0) TextButton(onClick = { vm.clearFolders() }) { Text("Clear") } },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            )
+            ListItem(
                 headlineContent = { Text("Individually added files") },
                 supportingContent = { Text("${vm.extraCount} file(s)") },
                 trailingContent = { if (vm.extraCount > 0) TextButton(onClick = { vm.clearExtraFiles() }) { Text("Clear") } },
@@ -612,7 +633,8 @@ fun SettingsScreen(vm: AppViewModel, pickers: Pickers, snack: SnackbarHostState)
             }
             SectionLabel("About")
             Text(
-                "NxDump extracts ExeFS, RomFS and DLC from XCI / NSP / NCA files you own. Keys never leave your device. " +
+                "NxDump extracts ExeFS, RomFS and DLC from XCI / NSP / NCA files you own, and from NUP files (unencrypted " +
+                    "Switch / Switch 2 dumps: base, updates and DLC in one file, no keys needed). Keys never leave your device. " +
                     "Compressed NSZ/XCZ files are not supported.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

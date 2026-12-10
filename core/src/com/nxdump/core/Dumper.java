@@ -131,10 +131,72 @@ public final class Dumper {
      */
     public static void dump(Container base, Container update, long appId, boolean exefs, boolean romfs,
                             List<Dlc> dlc, Keys keys, Sink sink, Progress prog, int threads) throws IOException {
+        dump(base, update, null, appId, exefs, romfs, dlc, null, keys, sink, prog, threads);
+    }
+
+    /** The game from a NUP file: its base package and, if wanted, an update package (from it or another NUP file). */
+    public static final class NupGame {
+        public final Nup.Package base, update;
+        public NupGame(Nup.Package base, Nup.Package update) { this.base = base; this.update = update; }
+    }
+
+    /**
+     * As above, with the game (ExeFS / RomFS) from NUP files when nupGame isn't null (then base / update are unused),
+     * and DLC packages from NUP files too (nupDlc: every package of one DLC title, in order: romfs, romfs_2...).
+     * keys may be null when nothing comes from an NSP / XCI.
+     */
+    public static void dump(Container base, Container update, NupGame nupGame, long appId, boolean exefs, boolean romfs,
+                            List<Dlc> dlc, List<List<Nup.Package>> nupDlc, Keys keys, Sink sink, Progress prog,
+                            int threads) throws IOException {
         List<Job> jobs = new ArrayList<>();
-        if (exefs || romfs) addGameJobs(base, update, appId, exefs, romfs, keys, jobs);
-        if (dlc != null) for (Dlc d : dlc) addDlcJobs(d, keys, jobs);
+        if (exefs || romfs) {
+            if (nupGame != null) addNupGameJobs(nupGame, exefs, romfs, jobs);
+            else addGameJobs(base, update, appId, exefs, romfs, needKeys(keys), jobs);
+        }
+        if (dlc != null) for (Dlc d : dlc) addDlcJobs(d, needKeys(keys), jobs);
+        if (nupDlc != null) for (List<Nup.Package> d : nupDlc) addNupDlcJobs(d, jobs);
         copy(jobs, sink, prog, threads);
+    }
+
+    private static Keys needKeys(Keys keys) throws NxException {
+        if (keys == null) throw new NxException("prod.keys is needed for NSP / XCI files (import it in Settings)");
+        return keys;
+    }
+
+    /**
+     * ExeFS: the update's when it has one (an update's ExeFS is the whole program), else the base's. RomFS: the
+     * base's files with the update's on top (same path: the update's), as the console layers a patch.
+     */
+    private static void addNupGameJobs(NupGame g, boolean exefs, boolean romfs, List<Job> jobs) throws IOException {
+        if (g.base == null) throw new NxException("Base game package is required to extract ExeFS / RomFS");
+        Nup.Package upd = g.update;
+        if (exefs) {
+            Nup.Package from = upd != null && upd.hasExeFs() ? upd : g.base;
+            if (!from.hasExeFs()) throw new NxException("ExeFS not found in \"" + from.nup().fileName + "\"");
+            for (Nup.FileRef f : from.exefs()) jobs.add(new Job("exefs/" + f.path, from.nup().open(f), 0, f.size));
+        }
+        if (romfs) {
+            java.util.Map<String, Job> files = new java.util.LinkedHashMap<>();
+            if (g.base.hasRomFs())
+                for (Nup.FileRef f : g.base.romfs()) files.put(f.path, new Job("romfs/" + f.path, g.base.nup().open(f), 0, f.size));
+            if (upd != null && upd.hasRomFs())
+                for (Nup.FileRef f : upd.romfs()) files.put(f.path, new Job("romfs/" + f.path, upd.nup().open(f), 0, f.size));
+            if (files.isEmpty()) throw new NxException("RomFS not found in \"" + g.base.nup().fileName + "\"");
+            jobs.addAll(files.values());
+        }
+    }
+
+    /** One DLC title from NUP packages: dlc/<TITLEID>/romfs[_n]/ (and exefs[_n]/ if a package has one). */
+    private static void addNupDlcJobs(List<Nup.Package> pkgs, List<Job> jobs) throws IOException {
+        if (pkgs.isEmpty()) return;
+        String tid = String.format("%016X", pkgs.get(0).titleId);
+        int idx = 0;
+        for (Nup.Package p : pkgs) {
+            idx++;
+            String suffix = idx > 1 ? "_" + idx : "";
+            for (Nup.FileRef f : p.romfs()) jobs.add(new Job("dlc/" + tid + "/romfs" + suffix + "/" + f.path, p.nup().open(f), 0, f.size));
+            for (Nup.FileRef f : p.exefs()) jobs.add(new Job("dlc/" + tid + "/exefs" + suffix + "/" + f.path, p.nup().open(f), 0, f.size));
+        }
     }
 
     private static void addGameJobs(Container base, Container update, long appId, boolean exefs, boolean romfs,

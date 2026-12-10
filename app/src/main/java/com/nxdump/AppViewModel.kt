@@ -28,6 +28,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var gamesName by mutableStateOf<String?>(null); private set
     var outputName by mutableStateOf<String?>(null); private set
     var extraCount by mutableIntStateOf(0); private set
+    var folderCount by mutableIntStateOf(0); private set
     val maxJobs = Prefs.maxJobs
     var jobs by mutableIntStateOf(prefs.jobs); private set
 
@@ -52,6 +53,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         gamesName = prefs.gamesTree?.let { Library.treeName(ctx, it) ?: "Selected folder" }
         outputName = prefs.outputTree?.let { Library.treeName(ctx, it) ?: "Selected folder" }
         extraCount = prefs.extraFiles.size
+        folderCount = prefs.extraTrees.size
     }
 
     fun changeJobs(v: Int) { jobs = v.coerceIn(1, maxJobs); prefs.jobs = jobs }
@@ -97,6 +99,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearExtraFiles() { prefs.extraFiles = emptySet(); refreshState(); rescan() }
 
+    /** A folder with a game and its updates / DLC anywhere inside it (subfolders of any depth up to Library.MAX_DEPTH). */
+    fun addFolder(uri: Uri) {
+        persist(uri, false)
+        prefs.extraTrees = prefs.extraTrees + uri.toString()
+        refreshState()
+        message = "Searching ${Library.treeName(ctx, uri.toString()) ?: "the folder"} and its subfolders\u2026"
+        rescan()
+    }
+
+    fun clearFolders() { prefs.extraTrees = emptySet(); refreshState(); rescan() }
+
     fun finishSetup() {
         prefs.setupDone = true
         setupDone = true
@@ -104,14 +117,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun rescan(force: Boolean = false) {
-        val keys = KeyStore.load(ctx)
-        if (keys == null) { games = emptyList(); problems = emptyList(); return }
+        val keys = KeyStore.load(ctx)  // (null: NUP files are still listed)
         scanJob?.cancel()
         scanJob = viewModelScope.launch(Dispatchers.IO) {
             scanning = true; scanDone = 0; scanTotal = 0
             try {
                 val files = ArrayList<LibFile>()
                 prefs.gamesTree?.let { files += Library.listTree(ctx, Uri.parse(it)) }
+                prefs.extraTrees.forEach { files += Library.listTree(ctx, Uri.parse(it)) }
                 prefs.extraFiles.forEach { u -> Library.stat(ctx, Uri.parse(u))?.let { files += it } }
                 val cache = if (force) emptyList() else Library.loadCache(ctx)
                 val entries = Library.scan(ctx, files.distinctBy { it.uri }, keys, cache, { !isActive }) { d, t ->
@@ -119,8 +132,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (isActive) {
                     Library.saveCache(ctx, entries)
-                    games = Library.group(entries)
-                    problems = entries.filter { it.kind < 0 || it.error != null }
+                    val g = Library.group(entries)
+                    games = g
+                    problems = entries.filter { it.kind < 0 || it.error != null }.distinctBy { it.uri } +
+                        Library.orphans(entries, g)
                 }
             } catch (e: Exception) {
                 if (e !is CancellationException) message = "Scan failed: ${e.message}"
@@ -137,7 +152,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 game.appId, game.base.name, game.base.uri, game.base.fileName,
                 update?.uri, update?.fileName, exefs, romfs,
                 dlc.map { DlcRef(it.uri, it.fileName, it.titleId) },
-                jobs,
+                jobs, update?.version,
             ),
         )
     }

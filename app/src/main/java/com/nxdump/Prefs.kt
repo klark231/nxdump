@@ -29,6 +29,11 @@ class Prefs(ctx: Context) {
         get() = sp.getString("output", null)
         set(v) = sp.edit().putString("output", v).apply()
 
+    /** Folders added from the library (Add folder): searched with every folder inside them. */
+    var extraTrees: Set<String>
+        get() = HashSet(sp.getStringSet("extra_trees", emptySet()) ?: emptySet())
+        set(v) = sp.edit().putStringSet("extra_trees", HashSet(v)).apply()
+
     var extraFiles: Set<String>
         get() = HashSet(sp.getStringSet("extra", emptySet()) ?: emptySet())
         set(v) = sp.edit().putStringSet("extra", HashSet(v)).apply()

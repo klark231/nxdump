@@ -69,6 +69,52 @@ public final class Analyzer {
         return out;
     }
 
+    /**
+     * The packages of a NUP file (no keys needed): base, updates and DLC, with the name, display version and icon from
+     * their metadata (an update or a base-less file without its own takes the file's application metadata).
+     */
+    public static List<Info> analyze(Nup nup) {
+        List<Info> out = new ArrayList<>();
+        Nup.Meta app = null;
+        try {
+            for (Nup.Package p : nup.packages)
+                if (p.kind == Nup.KIND_BASE && !p.meta().isEmpty()) { app = p.meta(); break; }
+            if (app == null)
+                for (Nup.Package p : nup.packages)
+                    if (!p.meta().isEmpty()) { app = p.meta(); break; }
+        } catch (IOException e) {
+            app = null;
+        }
+        for (Nup.Package p : nup.packages) {
+            Info info = new Info();
+            if (p.kind == Nup.KIND_BASE) info.kind = BASE;
+            else if (p.kind == Nup.KIND_UPDATE) info.kind = UPDATE;
+            else if (p.kind == Nup.KIND_ADDON) info.kind = DLC;
+            else continue;  // (addon updates / system data: reserved kinds)
+            info.titleId = p.titleId;
+            info.appId = appIdOf(p.titleId);
+            info.version = p.version;
+            try {
+                Nup.Meta own = p.meta();
+                Nup.Meta m = !own.isEmpty() || info.kind == DLC || app == null ? own : app;
+                info.name = m.bestName();
+                // (no display version stored: the list shows the raw version, as for an NSP without one; on Switch 2
+                // it counts releases, so decoding it as major.minor.micro would be wrong)
+                info.displayVersion = own.bestVersion();
+                if (info.kind != DLC) info.icon = m.bestIcon();
+            } catch (IOException e) {
+                info.error = e.getMessage();
+            }
+            out.add(info);
+        }
+        if (out.isEmpty()) {
+            Info i = new Info();
+            i.error = "No game, update or DLC in this NUP file";
+            out.add(i);
+        }
+        return out;
+    }
+
     private static void readControl(Info info, List<Nca> ncas) throws IOException {
         for (Nca n : ncas) {
             boolean byName = info.controlNca != null && n.name.equalsIgnoreCase(info.controlNca);
