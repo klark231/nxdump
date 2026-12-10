@@ -2,7 +2,10 @@ name: Build APK
 on:
   push:
     branches: [main, test]
+    tags: ['v*']
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,8 +28,31 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # a tag v1.2.3 names the version 1.2.3; every build counts up the version code
+          VERSION_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          VERSION_CODE: ${{ github.run_number }}
         run: gradle assembleRelease --no-daemon --stacktrace
+      - name: Name the APK
+        run: |
+          v="${GITHUB_REF_NAME}"
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) v="${v//\//-}-$(git rev-parse --short HEAD)" ;; esac
+          mkdir -p dist && cp app/build/outputs/apk/release/*.apk "dist/NxDump-$v.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: NxDump-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: dist/*.apk
+      # A tag: a GitHub release with the APK, the tag's message as its notes (pushed again: notes and APK replaced)
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          notes="$(git for-each-ref --format='%(contents)' "refs/tags/$tag")"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "NxDump $tag" --notes "$notes"
+            gh release upload "$tag" dist/*.apk --clobber
+          else
+            gh release create "$tag" dist/*.apk --title "NxDump $tag" --notes "$notes"
+          fi

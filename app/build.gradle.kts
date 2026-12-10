@@ -12,8 +12,9 @@ android {
         applicationId = "com.nxdump"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // CI: VERSION_NAME from a v* tag (v1.2.3 -> 1.2.3), VERSION_CODE the run number
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = System.getenv("VERSION_NAME")?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "1.0"
     }
 
     val ciKeystore = System.getenv("KEYSTORE_FILE")
